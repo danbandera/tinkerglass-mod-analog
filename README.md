@@ -179,7 +179,9 @@ radio. After four failures, and on every way out, the radio is restarted with th
 DJI's recorder. After boot the recorder can still be listening to the wireless feed. In analog that leaves the
 timer at `00:00` and creates no file. The worker switches the idle recorder to the display's write-back and
 checks the source before accepting a start. If it changed the source, it restores the wireless feed once analog
-ends and the recorder is idle. The saved OSD setting stays as it was.
+ends and the recorder is idle. During either switch, a press to start recording is ignored until the source
+is confirmed. Press Record again once the switch finishes. Stops still work. If the worker cannot observe
+the recorder on this firmware, DJI keeps control of the source. The saved OSD setting stays as it was.
 
 **A question of DJI's, asked once.** While O4's background recorder is idle, DJI's UI keeps asking the media service for
 the last background clip, and the service decodes part of every stored clip each time. In analog that went on for the whole

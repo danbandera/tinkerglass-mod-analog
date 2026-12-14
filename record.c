@@ -149,14 +149,29 @@ static struct {
     int ready, restore, fails, pause;
 } M;
 
+/* Without the instance symbol the worker cannot observe a start or clear F.pending.
+ * The button can still use getInstance and leave the choice of source to DJI. */
+static void source_start(void **instance)
+{
+    if (!R.instance || !R.state || !R.get || !M.get || !M.set) instance = NULL;
+    F_SET(M.instance, instance);
+    if (!instance) TG_LOG(H, TG_WARN, "recording: leaving the stream source to DJI: missing symbols");
+}
+
 static void source_step(int analog, void *rm)
 {
     void **instance = F_GET(M.instance);
     if (!instance) return;
     if (analog && F_GET(M.ready)) return;
     if (!analog) {
-        F_SET(M.ready, 0);
-        if (!M.restore) { M.fails = M.pause = 0; return; }
+        /* Close admission under the same lock as the press. A start that saw
+         * ready has now published F.pending. Never hold the lock over Binder. */
+        if (F_GET(M.ready)) {
+            if (pthread_mutex_trylock(&g_rate)) return;    /* a press is still being admitted */
+            F_SET(M.ready, 0);
+            pthread_mutex_unlock(&g_rate);
+        }
+        if (!F_GET(M.restore)) { M.fails = M.pause = 0; return; }
     }
     if (M.pause > 0) { M.pause--; return; }
     void *ms = *instance;
@@ -168,12 +183,12 @@ static void source_step(int analog, void *rm)
     if (from != want) {
         /* A notification can fail after the source changed. Remember the original
          * before writing, check the actual source and leave DJI's OSD setting alone. */
-        if (analog) M.restore = 1;
+        if (analog) F_SET(M.restore, 1);
         M.set(ms, want, 0);
         if (M.get(ms, &actual) || actual != want) goto retry;
         TG_LOG(H, TG_INFO, "recording: stream source %d -> %d", from, want);
     }
-    if (!analog) M.restore = 0;
+    if (!analog) F_SET(M.restore, 0);
     M.fails = 0;
     F_SET(M.ready, analog);
     return;
@@ -222,7 +237,14 @@ static void rate_step(void *rm)
 
 int record_press(int trigger, int long_press)
 {
-    if (!R.get || !stock_ui_analog()) return 0;
+    if (!R.get) return 0;
+    if (!stock_ui_analog()) {
+        /* The UI can already be digital while the worker is still restoring
+         * wireless. Leave stops and mode changes to DJI throughout. */
+        if (!F_GET(M.restore) || long_press || trigger == BY_MOTOR_OFF) return 0;
+        const int s = state_of(manager());
+        return trigger == BY_MOTOR_UP || (s != STARTING && s != RECORDING);
+    }
     int s = state(), want = s == STOPPING ? -1 : record_wanted(trigger, long_press, record_runs());
     if (want < 0) return 1;
     if (want) {
@@ -232,7 +254,7 @@ int record_press(int trigger, int long_press)
             TG_LOG(H, TG_WARN, "recording: waiting for the panel source");
             return 1;
         }
-        F_SET(F.pending, now_ns(CLOCK_MONOTONIC));
+        if (R.instance) F_SET(F.pending, now_ns(CLOCK_MONOTONIC));
         rate_change(R.get(), 1, F_GET(F.standard), 1, 1);
         pthread_mutex_unlock(&g_rate);
     }
@@ -368,9 +390,8 @@ void record_start(const tg_host *host)
     void **ms = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager9mInstanceE");
     *(void **)&M.get = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager13getStreamTypeEPi");
     *(void **)&M.set = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager26setStreamTypeSynchronouslyEib");
-    if (ms && M.get && M.set) F_SET(M.instance, ms);
-    else TG_LOG(H, TG_WARN, "recording: leaving the stream source to DJI: missing symbols");
     if (get && R.start && R.stop && R.state) *(void **)&R.get = get;
     else TG_LOG(H, TG_WARN, "no recording while analog: missing symbols");
+    source_start(ms);
     if (!R.instance || !P.get || !P.set) TG_LOG(H, TG_WARN, "recording: the frame rate and times of DJI's files stay as DJI has them: missing symbols");
 }

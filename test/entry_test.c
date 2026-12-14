@@ -43,9 +43,16 @@ static int fake_run_path(int kind, const char *mod, char *out, int n) {
 static int logged;
 static void count_log(char level, const char *mod, const char *fmt, ...) { (void)level; (void)mod; (void)fmt; logged++; }
 
-static int rec_state = IDLE, rec_starts;
-static void *fake_rec_get(void) { return *R.instance; }
-static int fake_rec_start(void *rm) { (void)rm; rec_starts++; return -1; }
+static int rec_state = IDLE, rec_starts, rec_fail = 1;
+static void *fake_rec_get(void) { static void *rm[RM_HANDLE / sizeof(void *) + 1]; return rm; }
+static int fake_rec_start(void *rm)
+{
+    (void)rm; rec_starts++;
+    if (rec_fail) return -1;
+    rec_state = RECORDING;
+    return 0;
+}
+static int fake_rec_stop(void *rm) { (void)rm; rec_state = IDLE; return 0; }
 static int fake_rec_state(void *rm) { (void)rm; return rec_state; }
 static struct { int type, reads, writes, reject, unacknowledged; } stream;
 static int fake_stream_get(void *self, int *type)
@@ -230,10 +237,10 @@ int main(void)
 
     /* ---- the recorder's source: write-back for analog, then DJI's own again ---- */
     {
-        void *rm = (void *[RM_HANDLE / sizeof(void *) + 1]){ 0 }, *ms = NULL;
+        void *rm = fake_rec_get(), *ms = NULL;
         H = &(tg_host){ .log = count_log };
-        R.instance = &rm; R.state = fake_rec_state; R.get = fake_rec_get; R.start = fake_rec_start;
-        M.instance = &ms; M.get = fake_stream_get; M.set = fake_stream_set;
+        R.instance = &rm; R.state = fake_rec_state; R.get = fake_rec_get; R.start = fake_rec_start; R.stop = fake_rec_stop;
+        M.get = fake_stream_get; M.set = fake_stream_set; source_start(&ms);
         record_step(1, NULL);
         CHECK(record_press(BY_QUICK_BAR, 0) && !rec_starts, "an early press cannot start on wireless");
         ms = &stream;
@@ -253,15 +260,32 @@ int main(void)
         const int reads = stream.reads;
         record_step(1, NULL);
         CHECK(stream.reads == reads && stream.writes == 1, "no polling once set");
+        fake_analog = 0;   /* stock_ui_set publishes digital before record_step */
+        CHECK(record_press(BY_QUICK_BAR, 0) && record_press(BY_RC, 0) && rec_starts == 1, "no O4 start before restoration");
+        CHECK(!record_press(BY_MOTOR_OFF, 0) && !record_press(BY_RC, 1), "motor off and long presses still reach DJI");
+        /* Pause a press between accepting the panel and publishing its pending start. */
+        pthread_mutex_lock(&g_rate);
+        source_step(0, rm);
+        CHECK(stream.type == 1 && stream.writes == 1, "do not switch under an admitted press");
+        F_SET(F.pending, now_ns(CLOCK_MONOTONIC));
+        pthread_mutex_unlock(&g_rate);
+        record_step(0, NULL);
+        CHECK(!M.ready && stream.type == 1 && stream.writes == 1, "wait for the admitted start to reach DJI");
+        rec_state = RECORDING;
+        CHECK(!record_press(BY_QUICK_BAR, 0) && !record_press(BY_RC, 0), "stops still reach DJI");
+        CHECK(record_press(BY_MOTOR_UP, 0), "a motor start is never a stop");
         for (rec_state = STARTING; rec_state <= STOPPING; rec_state++) record_step(0, NULL);
         CHECK(!M.ready && stream.type == 1 && stream.writes == 1, "wait for the recording to finish before restoring");
         rec_state = IDLE;
         stream.reject = 1;
         record_step(0, NULL);
         CHECK(stream.type == 1 && stream.writes == 2, "restore failed");
+        CHECK(record_press(BY_QUICK_BAR, 0) && record_press(BY_RC, 0), "O4 starts wait for a successful retry");
         stream.reject = 0;
         record_step(0, NULL);
         CHECK(stream.type == 0 && stream.writes == 3, "restore retried when idle");
+        CHECK(!record_press(BY_QUICK_BAR, 0) && !record_press(BY_RC, 0), "confirmed wireless: DJI handles both controls");
+        fake_analog = 1;
 
         stream.writes = 0;
         stream.type = 1;
@@ -280,7 +304,20 @@ int main(void)
         CHECK(M.ready && stream.type == 1 && stream.writes == 2, "retry succeeds even when notification fails");
         record_step(0, NULL);
         CHECK(stream.type == 0 && stream.writes == 3, "restore after an unacknowledged change");
-        R.instance = NULL; R.get = NULL; R.start = NULL; R.state = NULL;
+        R.instance = NULL; rec_fail = 0;
+        source_start(&ms);
+        CHECK(!M.instance, "no recorder instance symbol: leave the source to DJI");
+        for (int i = 0; i < 2; i++) {
+            fake_analog = 1;
+            record_step(1, NULL);
+            CHECK(record_press(BY_RC, 0) && rec_state == RECORDING, "getInstance alone still permits a start");
+            CHECK(record_press(BY_RC, 0) && rec_state == IDLE, "getInstance alone still permits a stop");
+            fake_analog = 0;
+            record_step(0, NULL);
+        }
+        CHECK(stream.writes == 3 && !F_GET(F.pending), "neither session changed the source or left a pending start");
+        fake_analog = 1;
+        R.get = NULL; R.start = NULL; R.stop = NULL; R.state = NULL;
         M.instance = NULL; M.get = NULL; M.set = NULL; H = NULL;
     }
 
