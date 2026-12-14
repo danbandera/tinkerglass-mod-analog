@@ -43,6 +43,27 @@ static int fake_run_path(int kind, const char *mod, char *out, int n) {
 static int logged;
 static void count_log(char level, const char *mod, const char *fmt, ...) { (void)level; (void)mod; (void)fmt; logged++; }
 
+static int rec_state = IDLE, rec_starts;
+static void *fake_rec_get(void) { return *R.instance; }
+static int fake_rec_start(void *rm) { (void)rm; rec_starts++; return -1; }
+static int fake_rec_state(void *rm) { (void)rm; return rec_state; }
+static struct { int type, reads, writes, reject, unacknowledged; } stream;
+static int fake_stream_get(void *self, int *type)
+{
+    CHECK(self == &stream, "read from DJI's existing manager");
+    stream.reads++;
+    *type = stream.type;
+    return 0;
+}
+static _Bool fake_stream_set(void *self, int type, _Bool save)
+{
+    CHECK(self == &stream && !save, "a temporary change on DJI's existing manager");
+    stream.writes++;
+    if (stream.reject) return 0;
+    stream.type = type;
+    return !stream.unacknowledged;
+}
+
 int main(void)
 {
     entry_run_paths(&(tg_host){ .path = fake_run_path }, "/data/test");
@@ -206,6 +227,62 @@ int main(void)
     CHECK(record_wanted(BY_RC, 0, 0) == 1, "the remote's button too");
     CHECK(record_wanted(BY_QUICK_BAR, 1, 0) == -1, "a long press (photo or video) does nothing");
     CHECK(record_wanted(BY_MOTOR_UP, 0, 0) == -1 && record_wanted(BY_MOTOR_OFF, 0, 1) == -1, "no aircraft's motors");
+
+    /* ---- the recorder's source: write-back for analog, then DJI's own again ---- */
+    {
+        void *rm = (void *[RM_HANDLE / sizeof(void *) + 1]){ 0 }, *ms = NULL;
+        H = &(tg_host){ .log = count_log };
+        R.instance = &rm; R.state = fake_rec_state; R.get = fake_rec_get; R.start = fake_rec_start;
+        M.instance = &ms; M.get = fake_stream_get; M.set = fake_stream_set;
+        record_step(1, NULL);
+        CHECK(record_press(BY_QUICK_BAR, 0) && !rec_starts, "an early press cannot start on wireless");
+        ms = &stream;
+        record_step(0, NULL);
+        CHECK(!stream.reads && !stream.writes, "no media service yet, then digital: leave it alone");
+        rec_state = RECORDING;
+        record_step(1, NULL);
+        CHECK(!stream.writes, "leave an O4 recording alone");
+        rec_state = IDLE;
+        F_SET(F.pending, now_ns(CLOCK_MONOTONIC));
+        record_step(1, NULL);
+        CHECK(!stream.writes, "a pending start keeps its source");
+        F_SET(F.pending, 0);
+        record_step(1, NULL);
+        CHECK(M.ready && stream.type == 1 && stream.writes == 1 && stream.reads >= 2, "select write-back and read it back");
+        CHECK(record_press(BY_QUICK_BAR, 0) && rec_starts == 1, "a press reaches the recorder once the panel is ready");
+        const int reads = stream.reads;
+        record_step(1, NULL);
+        CHECK(stream.reads == reads && stream.writes == 1, "no polling once set");
+        for (rec_state = STARTING; rec_state <= STOPPING; rec_state++) record_step(0, NULL);
+        CHECK(!M.ready && stream.type == 1 && stream.writes == 1, "wait for the recording to finish before restoring");
+        rec_state = IDLE;
+        stream.reject = 1;
+        record_step(0, NULL);
+        CHECK(stream.type == 1 && stream.writes == 2, "restore failed");
+        stream.reject = 0;
+        record_step(0, NULL);
+        CHECK(stream.type == 0 && stream.writes == 3, "restore retried when idle");
+
+        stream.writes = 0;
+        stream.type = 1;
+        record_step(1, NULL);
+        CHECK(M.ready, "already on write-back: ready to record");
+        record_step(0, NULL);
+        stream.type = 2;
+        record_step(1, NULL); record_step(0, NULL);
+        CHECK(!stream.writes, "leave pre-existing write-back and unknown sources alone");
+        stream.type = 0;
+        stream.reject = 1;
+        record_step(1, NULL);
+        CHECK(!M.ready && stream.type == 0 && stream.writes == 1, "the source did not change");
+        stream.reject = 0; stream.unacknowledged = 1;
+        record_step(1, NULL);
+        CHECK(M.ready && stream.type == 1 && stream.writes == 2, "retry succeeds even when notification fails");
+        record_step(0, NULL);
+        CHECK(stream.type == 0 && stream.writes == 3, "restore after an unacknowledged change");
+        R.instance = NULL; R.get = NULL; R.start = NULL; R.state = NULL;
+        M.instance = NULL; M.get = NULL; M.set = NULL; H = NULL;
+    }
 
     /* ---- a recording's frame period: whole fields, from the frames and the time between the presses ---- */
     const double ntsc = 1001 / 60000.0;

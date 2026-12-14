@@ -138,6 +138,53 @@ static int64_t now_ns(clockid_t c) { struct timespec t; clock_gettime(c, &t); re
 #define F_GET(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 #define F_SET(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
 
+/* stream_source_type can still be the wireless feed after boot. With no aircraft it
+ * delivers no frames, though startRecord succeeds. Only the worker calls the media
+ * service; a press must not wait on a synchronous source change. */
+enum { SOURCE_WIRELESS = 0, SOURCE_PANEL = 1 };
+static struct {
+    void **instance;
+    int (*get)(void *, int *);
+    _Bool (*set)(void *, int, _Bool);
+    int ready, restore, fails, pause;
+} M;
+
+static void source_step(int analog, void *rm)
+{
+    void **instance = F_GET(M.instance);
+    if (!instance) return;
+    if (analog && F_GET(M.ready)) return;
+    if (!analog) {
+        F_SET(M.ready, 0);
+        if (!M.restore) { M.fails = M.pause = 0; return; }
+    }
+    if (M.pause > 0) { M.pause--; return; }
+    void *ms = *instance;
+    if (!ms || F_GET(F.pending) || state_of(rm) != IDLE) return;
+
+    const int want = analog ? SOURCE_PANEL : SOURCE_WIRELESS;
+    int from, actual;
+    if (M.get(ms, &from) || (from != SOURCE_WIRELESS && from != SOURCE_PANEL)) goto retry;
+    if (from != want) {
+        /* A notification can fail after the source changed. Remember the original
+         * before writing, check the actual source and leave DJI's OSD setting alone. */
+        if (analog) M.restore = 1;
+        M.set(ms, want, 0);
+        if (M.get(ms, &actual) || actual != want) goto retry;
+        TG_LOG(H, TG_INFO, "recording: stream source %d -> %d", from, want);
+    }
+    if (!analog) M.restore = 0;
+    M.fails = 0;
+    F_SET(M.ready, analog);
+    return;
+
+retry:
+    if (++M.fails >= RATE_TRIES) {
+        TG_LOG(H, TG_WARN, "recording: cannot confirm stream source %d; again in %d s", want, RATE_PAUSE / 4);
+        M.fails = 0; M.pause = RATE_PAUSE;
+    }
+}
+
 double record_period(double wall, unsigned frames, double field)
 {
     if (frames < TG_RECORD_MIN_FRAMES || !(field > 0) || !(wall > 0)) return 0;
@@ -180,6 +227,11 @@ int record_press(int trigger, int long_press)
     if (want < 0) return 1;
     if (want) {
         pthread_mutex_lock(&g_rate);
+        if (F_GET(M.instance) && !F_GET(M.ready)) {
+            pthread_mutex_unlock(&g_rate);
+            TG_LOG(H, TG_WARN, "recording: waiting for the panel source");
+            return 1;
+        }
         F_SET(F.pending, now_ns(CLOCK_MONOTONIC));
         rate_change(R.get(), 1, F_GET(F.standard), 1, 1);
         pthread_mutex_unlock(&g_rate);
@@ -294,6 +346,7 @@ void record_step(int analog, const char *status)
     F_SET(F.standard, analog && standard ? (pal ? RECORD_PAL : RECORD_NTSC) : 0);
     if (rm) rate_step(rm);
     if (rm && F_GET(F.armed)) retime_step(rm);
+    source_step(analog, rm);
     if (analog || !g_ours) return;
     g_ours = 0;
     if (!record_runs()) return;
@@ -312,6 +365,11 @@ void record_start(const tg_host *host)
     R.instance = dlsym(RTLD_DEFAULT, "_ZN13RecordManager9mInstanceE");
     *(void **)&P.get = dlsym(RTLD_DEFAULT, "media_recorder_get_param");
     *(void **)&P.set = dlsym(RTLD_DEFAULT, "media_recorder_set_param");
+    void **ms = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager9mInstanceE");
+    *(void **)&M.get = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager13getStreamTypeEPi");
+    *(void **)&M.set = dlsym(RTLD_DEFAULT, "_ZN19MediaServiceManager26setStreamTypeSynchronouslyEib");
+    if (ms && M.get && M.set) F_SET(M.instance, ms);
+    else TG_LOG(H, TG_WARN, "recording: leaving the stream source to DJI: missing symbols");
     if (get && R.start && R.stop && R.state) *(void **)&R.get = get;
     else TG_LOG(H, TG_WARN, "no recording while analog: missing symbols");
     if (!R.instance || !P.get || !P.set) TG_LOG(H, TG_WARN, "recording: the frame rate and times of DJI's files stay as DJI has them: missing symbols");
