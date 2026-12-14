@@ -54,6 +54,12 @@ static int fake_rec_start(void *rm)
 }
 static int fake_rec_stop(void *rm) { (void)rm; rec_state = IDLE; return 0; }
 static int fake_rec_state(void *rm) { (void)rm; return rec_state; }
+static int fake_stale_stop(void *rm)
+{
+    (void)rm;
+    F_SET(F.pending, now_ns(CLOCK_MONOTONIC));  /* a new start between the sample and the lock */
+    return STOPPING;
+}
 static struct { int type, reads, writes, reject, unacknowledged; } stream;
 static int fake_stream_get(void *self, int *type)
 {
@@ -246,7 +252,14 @@ int main(void)
         ms = &stream;
         record_step(0, NULL);
         CHECK(!stream.reads && !stream.writes, "no media service yet, then digital: leave it alone");
+        fake_analog = 0;
+        record_input_begin();
+        CHECK(!record_press(BY_RC, 0), "a digital press goes to DJI");
+        fake_analog = 1;
+        record_step(1, NULL);
+        CHECK(!stream.writes, "hold wireless while the digital press is in flight");
         rec_state = RECORDING;
+        record_input_end();
         record_step(1, NULL);
         CHECK(!stream.writes, "leave an O4 recording alone");
         rec_state = IDLE;
@@ -304,6 +317,14 @@ int main(void)
         CHECK(M.ready && stream.type == 1 && stream.writes == 2, "retry succeeds even when notification fails");
         record_step(0, NULL);
         CHECK(stream.type == 0 && stream.writes == 3, "restore after an unacknowledged change");
+        F_SET(F.pending, now_ns(CLOCK_MONOTONIC) - (TG_RECORD_SETTLE_MS + 1) * 1000000LL);
+        R.state = fake_stale_stop;
+        rate_step(rm);
+        CHECK(F_GET(F.pending), "a stale STOPPING sample cannot clear a newer start");
+        R.state = fake_rec_state;
+        F_SET(F.pending, now_ns(CLOCK_MONOTONIC) - (TG_RECORD_SETTLE_MS + 1) * 1000000LL);
+        rate_step(rm);
+        CHECK(!F_GET(F.pending), "an unchanged pending start still times out");
         R.instance = NULL; rec_fail = 0;
         source_start(&ms);
         CHECK(!M.instance, "no recorder instance symbol: leave the source to DJI");

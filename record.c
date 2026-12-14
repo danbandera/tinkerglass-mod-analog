@@ -149,6 +149,13 @@ static struct {
     int ready, restore, fails, pause;
 } M;
 
+/* A digital press may already be on its way to DJI when the UI goes analog.
+ * Take no lock across a stock callback, which can itself pass through a hook. */
+static pthread_mutex_t g_input = PTHREAD_MUTEX_INITIALIZER;
+static unsigned inputs;
+void record_input_begin(void) { pthread_mutex_lock(&g_input); inputs++; pthread_mutex_unlock(&g_input); }
+void record_input_end(void) { pthread_mutex_lock(&g_input); inputs--; pthread_mutex_unlock(&g_input); }
+
 /* Without the instance symbol the worker cannot observe a start or clear F.pending.
  * The button can still use getInstance and leave the choice of source to DJI. */
 static void source_start(void **instance)
@@ -162,8 +169,15 @@ static void source_step(int analog, void *rm)
 {
     void **instance = F_GET(M.instance);
     if (!instance) return;
-    if (analog && F_GET(M.ready)) return;
-    if (!analog) {
+    if (analog) {
+        if (F_GET(M.ready)) return;
+        /* stock_ui_set has published analog before this check. A later input
+         * sees that mode, and an earlier one must finish its stock callback. */
+        pthread_mutex_lock(&g_input);
+        const int busy = inputs != 0;
+        pthread_mutex_unlock(&g_input);
+        if (busy) return;
+    } else {
         /* Close admission under the same lock as the press. A start that saw
          * ready has now published F.pending. Never hold the lock over Binder. */
         if (F_GET(M.ready)) {
@@ -223,10 +237,12 @@ int record_runs(void) { int s = state(); return s == STARTING || s == RECORDING;
 static void rate_step(void *rm)
 {
     if (P.pause > 0) { P.pause--; return; }
-    const int s = state_of(rm);         /* read before the lock: an IDLE seen early never clears a press's pending */
-    pthread_mutex_lock(&g_rate);
+    /* A state sampled before a press tells us nothing about that new start. */
     const int64_t pending = F_GET(F.pending);
-    if (pending && (s != IDLE || now_ns(CLOCK_MONOTONIC) - pending > TG_RECORD_SETTLE_MS * 1000000LL)) F_SET(F.pending, 0);
+    const int s = state_of(rm);
+    pthread_mutex_lock(&g_rate);
+    if (pending && pending == F_GET(F.pending) &&
+        (s != IDLE || now_ns(CLOCK_MONOTONIC) - pending > TG_RECORD_SETTLE_MS * 1000000LL)) F_SET(F.pending, 0);
     if (!rate_change(rm, 0, 0, s == IDLE, F_GET(F.pending) != 0)) P.fails = 0;
     else if (++P.fails >= RATE_TRIES) {         /* each call is read back first: one that did not take counts */
         TG_LOG(H, TG_WARN, "recording: the frame rate does not change; again in %d s", RATE_PAUSE / 4);
@@ -276,7 +292,9 @@ void _ZN11GlassCoolie27handleRecordCaptureKeyEventEbh(void *self, _Bool long_pre
 {
     static void (*real)(void *, _Bool, unsigned char);
     if (!real) real = (void (*)(void *, _Bool, unsigned char))dlsym(RTLD_NEXT, "_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh");
+    record_input_begin();
     if (!record_press(trigger, long_press) && real) real(self, long_press, trigger);
+    record_input_end();
 }
 
 /* DJI's files of this recording: written since it began (mtime a second early: the file system's grain), named after
